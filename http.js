@@ -75,12 +75,18 @@ async function waitDone(doneFilePath) {
     let attempts = 0;
     while (attempts < 6000) { // 60s max stream
         try {
-            let df = std.open(doneFilePath, "r");
-            if (df) {
-                df.close();
+            let content = std.loadFile(doneFilePath);
+            if (content !== null) {
+                if (content.startsWith("error:")) {
+                    throw new Error(`Ore Streaming Error: ${content.slice(6)}`);
+                }
                 return;
             }
-        } catch (_) {}
+        } catch (err) {
+            if (err.message && err.message.startsWith("Ore Streaming Error:")) {
+                throw err;
+            }
+        }
         await sleep(10);
         attempts++;
     }
