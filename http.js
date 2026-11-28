@@ -1,5 +1,5 @@
 // Node.js 'http' and 'https' compatibility module for WASI / QuickJS.
-// Routes outbound HTTP/HTTPS requests through the .ore_network VFS portal.
+// Natively routed through the Ore Kernel Host Linker (__ore__).
 
 import * as std from 'qjs:std';
 import * as os from 'qjs:os';
@@ -33,13 +33,47 @@ function sleep(ms) {
 }
 
 // Monotonic request ID generator.
-function generateRequestId() {
-    return `${Date.now()}_${Math.floor(Math.random() * 1000000)}`;
+let _reqCounter = 0;
+
+function generateUUID() {
+    _reqCounter = (_reqCounter + 1) >>> 0;
+    const hex = '0123456789abcdef';
+    let uuid = '';
+    for (let i = 0; i < 32; i++) {
+        uuid += hex[Math.floor(Math.random() * 16)];
+    }
+    return `${uuid}_${_reqCounter}`;
 }
 
-async function waitDone(doneFilePath) {
+// Awaits the .meta file (written immediately by Rust as soon as HTTP headers arrive)
+async function waitForMetadata(metaPath) {
     let attempts = 0;
     while (attempts < 3000) {
+        try {
+            let mf = std.open(metaPath, "r");
+            if (mf) {
+                mf.seek(0, std.SEEK_END);
+                let size = mf.tell();
+                mf.seek(0, std.SEEK_SET);
+                if (size > 0) {
+                    let mbuf = new ArrayBuffer(size);
+                    mf.read(mbuf, 0, size);
+                    mf.close();
+                    return JSON.parse(Buffer.from(mbuf).toString('utf8'));
+                }
+                mf.close();
+            }
+        } catch (_) {}
+        await sleep(5);
+        attempts++;
+    }
+    return { status: 504, status_text: "Gateway Timeout" };
+}
+
+// Awaits stream completion marker (.done)
+async function waitDone(doneFilePath) {
+    let attempts = 0;
+    while (attempts < 6000) { // 60s max stream
         try {
             let df = std.open(doneFilePath, "r");
             if (df) {
@@ -52,79 +86,61 @@ async function waitDone(doneFilePath) {
     }
 }
 
-// Polls target response file until completion or timeout.
-async function waitForResponse(resFilePath, metaFilePath) {
-    let attempts = 0;
-    while (attempts < 3000) { // 30-second timeout
-        try {
-            let f = std.open(resFilePath, "r");
-            if (f) {
-                f.seek(0, std.SEEK_END);
-                let size = f.tell();
-                f.seek(0, std.SEEK_SET);
-                
-                if (size > 0) {
-                    let buffer = new ArrayBuffer(size);
-                    f.read(buffer, 0, size);
-                    f.close();
-                    
-                    // Clean up response file from VFS
-                    try {
-                        if (os && (os.remove || os.unlink)) {
-                            (os.remove || os.unlink)(resFilePath);
-                        } else {
-                            let clear = std.open(resFilePath, "w");
-                            if (clear) clear.close();
-                        }
-                    } catch (_) {}
+// Synchronous fetch (Uses __ore__.fetch - 0 timers, 0 polling, instant block & return)
+export function fetchSync(url, options = {}) {
+    const method = (options.method || 'GET').toUpperCase();
+    const filename = `dl_${generateUUID()}.bin`;
+    const bodyPath = `/ore_tmp/${filename}`;
+    const metaPath = `/ore_tmp/${filename}.meta`;
 
-                    // Read metadata if available
-                    let meta = {};
-                    if (metaFilePath) {
-                        try {
-                            let mf = std.open(metaFilePath, "r");
-                            if (mf) {
-                                mf.seek(0, std.SEEK_END);
-                                let msize = mf.tell();
-                                mf.seek(0, std.SEEK_SET);
-                                if (msize > 0) {
-                                    let mbuf = new ArrayBuffer(msize);
-                                    mf.read(mbuf, 0, msize);
-                                    let mstr = Buffer.from(mbuf).toString('utf8');
-                                    meta = JSON.parse(mstr);
-                                }
-                                mf.close();
-                                try {
-                                    if (os && (os.remove || os.unlink)) {
-                                        (os.remove || os.unlink)(metaFilePath);
-                                    }
-                                } catch (_) {}
-                            }
-                        } catch (_) {}
-                    }
-                    
-                    return { buffer: Buffer.from(buffer), meta };
-                }
-                f.close();
-            }
-        } catch (_) {}
-        
-        await sleep(10); // Yield execution without consuming CPU fuel
-        attempts++;
+    const headersJson = JSON.stringify(options.headers || {});
+    const bodyStr = options.body ? options.body.toString() : "";
+
+    // Halts WASM until Rust finishes the entire download and returns HTTP status (e.g. 200)
+    const statusCode = globalThis.__ore__.fetch(
+        method,
+        url.toString(),
+        headersJson,
+        bodyStr,
+        filename
+    );
+
+    if (statusCode < 0) {
+        throw new Error(`ORE Firewall Blocked Request (Code: ${statusCode})`);
     }
-    throw new Error(`ORE Network Portal Timeout on ${resFilePath}`);
+
+    // The file is ALREADY 100% on disk! Read it immediately with zero waiting:
+    const bodyText = std.loadFile(bodyPath) || "";
+    let meta = {};
+    try {
+        const metaStr = std.loadFile(metaPath);
+        if (metaStr) meta = JSON.parse(metaStr);
+    } catch (_) {}
+
+    // Clean up temporary files
+    try { os.remove(bodyPath); } catch (_) {}
+    try { os.remove(metaPath); } catch (_) {}
+    try { os.remove(`${bodyPath}.done`); } catch (_) {}
+
+    return {
+        ok: statusCode >= 200 && statusCode < 300,
+        status: statusCode,
+        headers: meta.headers || {},
+        text: () => bodyText,
+        json: () => JSON.parse(bodyText)
+    };
 }
 
+// Asynchronous fetch (Uses __ore__.fetchAsync - spawns background thread in Rust, returns immediately)
 export async function fetch(url, options = {}) {
     const method = (options.method || 'GET').toUpperCase();
-    const reqId = generateRequestId();
+    const reqId = generateUUID();
 
-    // Dedicated VFS channel per request flight
-    const targetFilename = `.ore_network/dl_${reqId}.bin`;
-    const reqFilePath = `/ore_tmp/.ore_network/req_${reqId}.json`;
-    const resFilePath = `/ore_tmp/.ore_network/res_${reqId}.bin`;
-    const metaFilePath = `/ore_tmp/.ore_network/res_${reqId}.meta`;
-    const doneFilePath = `/ore_tmp/${targetFilename}.done`;
+    // Pure filename (no directories, strictly conforms to shims.rs traversal check)
+    const filename = `dl_${reqId}.bin`;
+    const bodyPath = `/ore_tmp/${filename}`;
+    const metaPath = `/ore_tmp/${filename}.meta`;
+    const donePath = `/ore_tmp/${filename}.done`;
 
     const sanitizedHeaders = Object.assign({}, options.headers || {});
     for (const k of Object.keys(sanitizedHeaders)) {
@@ -132,34 +148,34 @@ export async function fetch(url, options = {}) {
             delete sanitizedHeaders[k];
         }
     }
+    const headersJson = JSON.stringify(sanitizedHeaders);
+    const bodyStr = options.body ? options.body.toString() : "";
 
-    const reqPayload = JSON.stringify({
-        method: method,
-        url: url.toString(),
-        headers: sanitizedHeaders,
-        body: options.body ? options.body.toString() : "",
-        filename: targetFilename
-    });
+    // Native path (Calls quickjs-ore.c -> shims.rs)
+    if (typeof globalThis.__ore__ !== 'undefined' && globalThis.__ore__.fetchAsync) {
+        // Instant Host Syscall: Spawns background thread in Rust and returns 0 immediately!
+        const result = globalThis.__ore__.fetchAsync(
+            method,
+            url.toString(),
+            headersJson,
+            bodyStr,
+            filename
+        );
 
-    let reqFile = std.open(reqFilePath, "w");
-    if (!reqFile) throw new Error("ORE Network Portal Unreachable");
-    reqFile.puts(reqPayload);
-    reqFile.close();
-
-    const { buffer: rawBuffer, meta } = await waitForResponse(resFilePath, metaFilePath);
-    const statusChar = rawBuffer.slice(0, 1).toString('utf8');
-    const payload = rawBuffer.slice(1);
-
-    if (statusChar !== '0') {
-        throw new Error(`ORE Firewall Blocked Request: ${payload.toString('utf8')}`);
+        if (result < 0) {
+            throw new Error(`ORE Firewall Blocked Request (Code: ${result})`);
+        }
+    } else {
+        throw new Error("ORE Native Linker (__ore__) not found in QuickJS runtime.");
     }
 
-    const bodyPath = `/ore_tmp/${targetFilename}`;
-    const statusCode = (meta && meta.status) ? meta.status : 200;
-    const statusText = (meta && meta.status_text) ? meta.status_text : (STATUS_CODES[statusCode] || 'OK');
+    // Await metadata from host kernel (arrives in ~5-15ms upon HTTP connection)
+    const meta = await waitForMetadata(metaPath);
+    const statusCode = meta.status || 200;
+    const statusText = meta.status_text || (STATUS_CODES[statusCode] || 'OK');
 
     const headersMap = new Map();
-    if (meta && meta.headers && typeof meta.headers === 'object') {
+    if (meta.headers && typeof meta.headers === 'object') {
         for (const [k, v] of Object.entries(meta.headers)) {
             headersMap.set(k.toLowerCase(), v);
         }
@@ -172,19 +188,19 @@ export async function fetch(url, options = {}) {
         status: statusCode,
         statusText: statusText,
         headers: headersMap,
-        cookies: (meta && meta.cookies) ? meta.cookies : {},
+        cookies: meta.cookies || {},
         _bodyPath: bodyPath,
-        _donePath: doneFilePath,
+        _donePath: donePath,
         text: async () => {
-            await waitDone(doneFilePath);
+            await waitDone(donePath);
             return std.loadFile(bodyPath);
         },
         json: async () => {
-            await waitDone(doneFilePath);
+            await waitDone(donePath);
             return JSON.parse(std.loadFile(bodyPath));
         },
         arrayBuffer: async () => {
-            await waitDone(doneFilePath);
+            await waitDone(donePath);
             let f = std.open(bodyPath, "rb");
             if (!f) return new ArrayBuffer(0);
             f.seek(0, std.SEEK_END);
@@ -425,6 +441,7 @@ export default {
     Agent,
     globalAgent,
     fetch,
+    fetchSync,
     request,
     get,
     ClientRequest,

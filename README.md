@@ -1,6 +1,6 @@
 # Pure WASM Node.js Compatibility Layer (`ore-node-std`)
 
-[![ORE Kernel](https://img.shields.io/badge/Core%20System-ORE%20Kernel-6366f1.svg?logo=rust)](https://github.com/Mahavishnu-K/ore-kernel)
+[![Ore Kernel](https://img.shields.io/badge/Core%20System-ORE%20Kernel-6366f1.svg?logo=rust)](https://github.com/Mahavishnu-K/ore-kernel)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](file:///d:/wasm-std-modules/javascript/modules/LICENSE)
 [![Engine: Wasmtime](https://img.shields.io/badge/WASM_Engine-Wasmtime%2045%2B-orange.svg)](https://wasmtime.dev/)
 [![Spec: WASI Preview 1](https://img.shields.io/badge/Spec-WASI%20P1-purple.svg)](https://wasi.dev/)
@@ -18,7 +18,7 @@ Traditional runtimes like Node.js or V8/Deno are heavy, consume 50–150 MB of m
 
 Prior attempts to bridge this gap (such as `wasmedge-quickjs`) introduced **proprietary host-level lock-in**, relying on non-standard C++ host functions (`_node:os`, `_node:crypto`, and proprietary socket extensions) that completely break on standard WebAssembly runtimes like **Wasmtime (WASI Preview 1)**.
 
-**`ore-node-std`** is an engineered, self-contained, pure-JavaScript Node.js compatibility layer rewritten from the ground up to execute securely and deterministically on **standard Wasmtime WASI Preview 1** inside the **[ORE Kernel](https://github.com/Mahavishnu-K/ore-kernel)**. It eliminates all proprietary host bindings, severs foreign V8/Deno primordials, enforces strict POSIX module resolution, provides dual-format CJS/ESM dynamic linking, restores full Node.js stream contracts, and offloads heavy crypto and networking to the host kernel via safe Virtual File System (VFS) portals.
+**`ore-node-std`** is an engineered, self-contained, pure-JavaScript Node.js compatibility layer rewritten from the ground up to execute securely and deterministically on **standard Wasmtime WASI Preview 1** inside the **[Ore Kernel](https://github.com/Mahavishnu-K/ore-kernel)**. It eliminates all proprietary host bindings, severs foreign V8/Deno primordials, enforces strict POSIX module resolution, provides dual-format CJS/ESM dynamic linking, restores full Node.js stream contracts, offloads heavy crypto to the host kernel via a safe Virtual File System (VFS) portal, and routes networking through the firewalled ORE native host linker (`__ore__`).
 
 ---
 
@@ -47,9 +47,9 @@ Prior attempts to bridge this gap (such as `wasmedge-quickjs`) introduced **prop
                     ┌────────────────────┴────────────────────┐
                     ▼                                         ▼
 +---------------------------------------+ +-----------------------------------------+
-|     QUICKJS EMBEDDED C MODULES        | |         ORE KERNEL VFS PORTALS          |
-|    - 'std' (open, read, write, seek)  | |  - /ore_tmp/.ore_crypto (Rust Crypto)   |
-|    - 'os'  (stat, remove, sleep)      | |  - /ore_tmp/.ore_network (Reqwest HTTP) |
+|     QUICKJS EMBEDDED C MODULES        | |      ORE KERNEL HOST INTERFACES         |
+|    - 'std' (open, read, write, seek)  | |  - VFS: /ore_tmp/.ore_crypto (Crypto)   |
+|    - 'os'  (stat, remove, sleep)      | |  - __ore__.fetch/fetchAsync (Reqwest)   |
 +---------------------------------------+ +-----------------------------------------+
                     │                                         │
                     └────────────────────┬────────────────────┘
@@ -90,7 +90,7 @@ To engineer a self-contained, pure-JavaScript Node.js compatibility runtime (`js
 
 #### Objective 5: Maintain Zero-Trust Capabilities & Hardware Portals
 * **Hardware-Accelerated Crypto Bridge:** Offload CPU-heavy cryptographic operations (SHA-256, HMAC, PBKDF2, AES-GCM) from QuickJS to the Rust host kernel via the `.ore_crypto` VFS register, preserving Wasmtime CPU fuel.
-* **Firewalled Zero-RAM Network Routing:** Route all outgoing HTTP/HTTPS calls through the `.ore_network` VFS portal to the host's `reqwest` client, enforcing manifest domain rules, blocking localhost/SSRF, and streaming response bodies straight to disk.
+* **Firewalled Zero-RAM Network Routing:** Route all outgoing HTTP/HTTPS calls through the ORE native host linker (`globalThis.__ore__.fetch` / `fetchAsync`) to the host's `reqwest` client, enforcing manifest domain rules, blocking localhost/SSRF, and streaming response bodies straight to disk.
 * **Air-Gapped Sandbox Enclosure:** Block arbitrary outbound sockets and inbound listening servers (`http.createServer()`), ensuring agent scripts remain strictly contained within designated WASI preopens (`/ore_tmp`, `/workspace`).
 
 ---
@@ -138,13 +138,45 @@ QuickJS lacks native JIT assembly optimization, making SHA-256 rounds or PBKDF2 
 * A high-efficiency host watcher thread running in Rust detects the request, executes native hardware-accelerated crypto via `ore_core::crypto::KernelCrypto`, and atomically writes the result to `/ore_tmp/.ore_crypto/res.bin`.
 * QuickJS yields execution using `os.sleep(1)` (WASI `poll_oneoff`), burning **zero CPU fuel** while awaiting host completion.
 
-### 3. Firewalled Zero-RAM Network Portal (`.ore_network`)
-Standard WASI Preview 1 does not standardize arbitrary TCP sockets. `http.js` and `https.js` provide full client parity (`http.request`, `http.get`, `https.request`, and `globalThis.fetch`):
-* Requests are serialized to JSON in `/ore_tmp/.ore_network/req_<id>.json`.
-* The ORE Kernel network supervisor validates the domain and HTTP method against the agent's manifest whitelist (`allowed_methods`, `domain`).
-* Localhost/private IP addresses (`127.0.0.1`, `0.0.0.0`, `localhost`, `[::1]`) are blocked unless explicitly authorized.
-* The host downloads the response stream via `reqwest` and pipes it directly to disk (`/ore_tmp/.ore_network/dl_<id>.bin`).
-* **Zero RAM Bloat:** The guest receives a file-backed stream (`IncomingMessage`), allowing gigabyte-scale downloads within tiny WASM memory boundaries.
+### 3. Firewalled Zero-RAM Network Linker (`__ore__`)
+Standard WASI Preview 1 does not standardize arbitrary TCP sockets. `http.js` provides full client parity (`http.request`, `http.get`, `https.request`, `globalThis.fetch`, and `fetchSync`) by calling the ORE Kernel's native host linker, `globalThis.__ore__`, which the host registers inside QuickJS (`quickjs-ore.c` → `shims.rs`). This replaces the earlier file-based `.ore_network/req_<id>.json` request portal.
+
+**Host linker calls**
+
+| Call | Used by | Behaviour |
+| :--- | :--- | :--- |
+| `__ore__.fetchAsync(method, url, headersJson, body, filename)` | `fetch()`, `http.request`, `http.get` | Spawns a background download thread in Rust and returns `0` at once. |
+| `__ore__.fetch(method, url, headersJson, body, filename)` | `fetchSync()` | Blocks the guest until the whole download is on disk, then returns the HTTP status code. |
+
+A negative return value means the kernel firewall rejected the request, and the guest throws `ORE Firewall Blocked Request (Code: <n>)`. If `__ore__` is not present, `fetch()` throws `ORE Native Linker (__ore__) not found in QuickJS runtime.`
+
+**Request lifecycle**
+* Each request gets a unique ID (32 random hex characters plus a monotonic counter) and a flat filename `dl_<id>.bin`. The filename has no directory part, so it passes the host's path-traversal check in `shims.rs`.
+* The ORE Kernel network supervisor validates the domain and HTTP method against the agent's manifest whitelist (`allowed_methods`, `domain`). Localhost/private IP addresses (`127.0.0.1`, `0.0.0.0`, `localhost`, `[::1]`) are blocked unless explicitly authorized.
+* `Accept-Encoding` headers are stripped from `fetch()` and `ClientRequest` requests, so the body written to disk is never compressed.
+* The host writes three files to `/ore_tmp`:
+
+| File | Written when | Contents |
+| :--- | :--- | :--- |
+| `dl_<id>.bin` | While the body downloads | Raw response body, streamed by `reqwest` straight to disk. |
+| `dl_<id>.bin.meta` | As soon as response headers arrive | JSON: `status`, `status_text`, `headers`, `cookies`. |
+| `dl_<id>.bin.done` | When the body is complete | Empty completion marker. |
+
+**Async `fetch()` response**
+* `fetch()` resolves as soon as the `.meta` file appears, before the body has finished downloading. It polls every 5 ms; if no metadata arrives after 3000 polls, it resolves with status `504 Gateway Timeout`.
+* The response object exposes `ok`, `status`, `statusText`, `headers` (a `Map` with lower-cased keys), and `cookies`.
+* `text()`, `json()`, and `arrayBuffer()` wait for the `.done` marker (polling every 10 ms, up to about 60 s) before reading the body.
+
+**Sync `fetchSync()` response**
+* Returns `{ ok, status, headers, text(), json() }`, where `text()` and `json()` are synchronous.
+* Reads the body and metadata immediately after `__ore__.fetch` returns, then deletes the `.bin`, `.meta`, and `.done` files.
+* Uses no timers or polling, so it suits scripts that cannot rely on the event loop.
+
+**Node-style streaming (`http.request` / `http.get`)**
+* `ClientRequest` (a `Writable`) buffers written chunks and dispatches through `fetch()` on `end()`.
+* The response is an `IncomingMessage` (a `Readable`) that carries the real `statusCode`, `statusMessage`, `headers`, and `rawHeaders` from the `.meta` file. It accepts either a `Map` or a plain object for headers.
+* **Zero RAM Bloat:** `IncomingMessage` tails `dl_<id>.bin` every 10 ms and pushes each new byte range as a chunk until `.done` appears. Data reaches `on('data')` listeners while the download is still in progress, and gigabyte-scale downloads fit within tiny WASM memory limits.
+* `http.createServer()` and `http.Server` throw, because inbound servers are forbidden in the sandbox.
 
 ### 4. Deterministic Stream Pipeline (`stream.js`)
 Full Streams3 implementation featuring:
@@ -166,7 +198,7 @@ javascript/modules/
 ├── encoding.js               # WHATWG TextEncoder & TextDecoder
 ├── events.js                 # Pure ES Module EventEmitter with captureRejections & symbol support
 ├── fs.js                     # Synchronous C QuickJS 'std'/'os' backed fs implementation
-├── http.js                   # Dual-protocol HTTP/HTTPS client with VFS network streaming
+├── http.js                   # HTTP/HTTPS client + fetch/fetchSync via the __ore__ host linker
 ├── os.js                     # Pure POSIX system indicators & constants without host leaks
 ├── path.js                   # Self-contained POSIX path implementation
 ├── process.js                # Process identifiers, environment, memory usage, & hrtime
@@ -211,7 +243,7 @@ javascript/modules/
 | Module | Subpath / Alias | Backing Engine | Key Capabilities |
 | :--- | :--- | :--- | :--- |
 | **`fs`** | `node:fs`, `fs/promises` | QuickJS C `std` / `os` | `readFileSync`, `writeFileSync`, `statSync`, `readdirSync`, `unlinkSync`, `mkdirSync`, `copyFileSync`, `createReadStream`, `createWriteStream`, and full `promises.*` API. |
-| **`http`** | `node:http`, `https`, `node:https` | ORE Network Portal (`reqwest`) | Dual-protocol client, `http.request`, `http.get`, `https.request`, `IncomingMessage` (Readable stream), `ClientRequest` (Writable stream), agent pooling, global `fetch`. |
+| **`http`** | `node:http`, `https`, `node:https` | ORE Native Linker `__ore__` (`reqwest`) | Dual-protocol client, `http.request`, `http.get`, `https.request`, `IncomingMessage` (incrementally streamed Readable), `ClientRequest` (Writable stream), `Agent` / `globalAgent`, global async `fetch` (resolves on headers), blocking `fetchSync`. |
 | **`stream`** | `node:stream`, `stream/promises`, `stream/consumers` | Pure ES / Microtasks | `Readable`, `Writable`, `Duplex`, `Transform`, `PassThrough`, `pipeline`, `finished`, `consumers.text()`, `consumers.json()`. |
 | **`crypto`** | `node:crypto` | ORE Hardware Portal + JS | SHA-256, HMAC, PBKDF2, AES-256-CBC, CSPRNG (`randomBytes`), `createHash`, `createHmac`. |
 | **`buffer`** | `node:buffer`, `globalThis.Buffer` | Pure JS | `Buffer.from`, `Buffer.alloc`, Base64, Hex, UTF-8, binary conversions, slice, copy, concat. |
@@ -264,6 +296,8 @@ wasi_builder.env("NODE_PATH", "/modules");
 // 4. Configure fuel limits to prevent runaway loops (e.g., 5 Billion instructions)
 store.set_fuel(5_000_000_000)?;
 ```
+
+> **Networking requirement:** `http.js` needs the host to register the native linker object `globalThis.__ore__` in QuickJS, with `fetch` (blocking) and `fetchAsync` (background thread) functions. Both take `(method, url, headersJson, body, filename)`, write `dl_<id>.bin`, `.meta`, and `.done` under `/ore_tmp`, and return a negative code when the firewall rejects a request. Without the linker, `fetch()` throws at call time.
 
 ---
 
